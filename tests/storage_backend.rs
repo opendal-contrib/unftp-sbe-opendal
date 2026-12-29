@@ -30,36 +30,39 @@ use unftp_core::auth::DefaultUser;
 use unftp_core::storage::{ErrorKind, Metadata, StorageBackend};
 use unftp_sbe_opendal::OpendalStorage;
 
-/// Test layer that injects a fixed [`opendal::ErrorKind`] for `stat` calls on
-/// one path and can hide the `list` capability, emulating backends whose
-/// `stat` fails for reasons other than a missing path.
+/// Test layer that injects fixed [`opendal::ErrorKind`]s for `stat` or `list`
+/// calls on one path and can hide the `list` capability, emulating backends
+/// whose metadata checks fail for reasons other than a missing path.
 #[derive(Debug)]
-struct StatErrorLayer {
+struct ErrorInjectionLayer {
     injected_path: &'static str,
-    injected_kind: opendal::ErrorKind,
+    injected_stat_kind: opendal::ErrorKind,
+    injected_list_kind: Option<opendal::ErrorKind>,
     hide_list: bool,
 }
 
-impl raw::Layer for StatErrorLayer {
+impl raw::Layer for ErrorInjectionLayer {
     fn apply_service(&self, srv: raw::Servicer) -> raw::Servicer {
-        Arc::new(StatErrorService {
+        Arc::new(ErrorInjectionService {
             inner: srv,
             injected_path: self.injected_path,
-            injected_kind: self.injected_kind,
+            injected_stat_kind: self.injected_stat_kind,
+            injected_list_kind: self.injected_list_kind,
             hide_list: self.hide_list,
         })
     }
 }
 
 #[derive(Debug)]
-struct StatErrorService {
+struct ErrorInjectionService {
     inner: raw::Servicer,
     injected_path: &'static str,
-    injected_kind: opendal::ErrorKind,
+    injected_stat_kind: opendal::ErrorKind,
+    injected_list_kind: Option<opendal::ErrorKind>,
     hide_list: bool,
 }
 
-impl raw::Service for StatErrorService {
+impl raw::Service for ErrorInjectionService {
     type Reader = oio::Reader;
     type Writer = oio::Writer;
     type Lister = oio::Lister;
@@ -98,7 +101,7 @@ impl raw::Service for StatErrorService {
     ) -> opendal::Result<raw::RpStat> {
         if path == self.injected_path {
             return Err(opendal::Error::new(
-                self.injected_kind,
+                self.injected_stat_kind,
                 "stat error injected by the test",
             ));
         }
@@ -133,6 +136,11 @@ impl raw::Service for StatErrorService {
         path: &str,
         args: raw::OpList,
     ) -> opendal::Result<Self::Lister> {
+        if path == self.injected_path
+            && let Some(kind) = self.injected_list_kind
+        {
+            return Err(opendal::Error::new(kind, "list error injected by the test"));
+        }
         self.inner.list(ctx, path, args)
     }
 
@@ -713,9 +721,10 @@ async fn cwd_propagates_stat_errors() -> Result<()> {
                 ErrorKind::PermanentDirectoryNotAvailable,
             ),
         ] {
-            let op = Operator::new(services::Memory::default())?.layer(StatErrorLayer {
+            let op = Operator::new(services::Memory::default())?.layer(ErrorInjectionLayer {
                 injected_path: "forbidden/",
-                injected_kind,
+                injected_stat_kind: injected_kind,
+                injected_list_kind: None,
                 hide_list,
             });
             let storage = OpendalStorage::new(op);
@@ -773,9 +782,10 @@ async fn cwd_on_backend_without_list_capability() -> Result<()> {
 async fn metadata_returns_directory_after_mkd() -> Result<()> {
     let root = tempfile::tempdir()?;
     let fs = services::Fs::default().root(root.path().to_str().context("non-UTF-8 test root")?);
-    let op = Operator::new(fs)?.layer(StatErrorLayer {
+    let op = Operator::new(fs)?.layer(ErrorInjectionLayer {
         injected_path: "sub",
-        injected_kind: opendal::ErrorKind::NotFound,
+        injected_stat_kind: opendal::ErrorKind::NotFound,
+        injected_list_kind: None,
         hide_list: false,
     });
     let storage = OpendalStorage::new(op);
@@ -848,6 +858,64 @@ async fn metadata_missing_returns_file_not_available() -> Result<()> {
         .await
         .expect_err("metadata /missing must fail");
     assert_eq!(err.kind(), ErrorKind::PermanentFileNotAvailable);
+    Ok(())
+}
+
+/// `mkd` must fail closed when the existence check hits a `stat` or `list`
+/// error other than a missing path, and must not create the directory.
+#[tokio::test]
+async fn mkd_fails_closed_on_metadata_errors() -> Result<()> {
+    let user = DefaultUser;
+
+    for (injected_path, stat_kind, list_kind, expected_kind, label) in [
+        (
+            "forbidden",
+            opendal::ErrorKind::PermissionDenied,
+            None,
+            ErrorKind::PermissionDenied,
+            "stat path permission denied",
+        ),
+        (
+            "forbidden/",
+            opendal::ErrorKind::Unexpected,
+            None,
+            ErrorKind::LocalError,
+            "stat directory unexpected error",
+        ),
+        (
+            "forbidden/",
+            opendal::ErrorKind::NotFound,
+            Some(opendal::ErrorKind::PermissionDenied),
+            ErrorKind::PermissionDenied,
+            "list permission denied",
+        ),
+        (
+            "forbidden/",
+            opendal::ErrorKind::NotFound,
+            Some(opendal::ErrorKind::Unexpected),
+            ErrorKind::LocalError,
+            "list unexpected error",
+        ),
+    ] {
+        let base = Operator::new(services::Memory::default())?;
+        let op = base.clone().layer(ErrorInjectionLayer {
+            injected_path,
+            injected_stat_kind: stat_kind,
+            injected_list_kind: list_kind,
+            hide_list: false,
+        });
+        let storage = OpendalStorage::new(op);
+
+        let err = storage
+            .mkd(&user, "forbidden")
+            .await
+            .expect_err("mkd must fail when the metadata check fails");
+        assert_eq!(err.kind(), expected_kind, "{label}");
+        assert!(
+            !base.exists("forbidden/").await?,
+            "{label}: mkd must not create the directory"
+        );
+    }
     Ok(())
 }
 
