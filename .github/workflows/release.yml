@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CRATE: unftp-sbe-opendal
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      state: ${{ steps.registry.outputs.state }}
+      version: ${{ steps.tag.outputs.version }}
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify signed tag from green main and crate version
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "refusing non-stable tag: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$(git status --porcelain)" != "" ]; then
+            echo "working tree is not clean" >&2
+            exit 1
+          fi
+          git fetch --force --no-tags origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}")" != "tag" ]; then
+            echo "tag must be annotated and signed" >&2
+            exit 1
+          fi
+          tag_object="$(git rev-parse "refs/tags/${GITHUB_REF_NAME}")"
+          commit="$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")"
+          if [ "$commit" != "$(git rev-parse HEAD)" ]; then
+            echo "tag ${GITHUB_REF_NAME} moved" >&2
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" |
+            jq -e --arg sha "$tag_object" '.object.type == "tag" and .object.sha == $sha' >/dev/null
+          gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_object}" |
+            jq -e --arg tag "$GITHUB_REF_NAME" --arg sha "$commit" '
+              .tag == $tag and .object.type == "commit" and
+              .object.sha == $sha and .verification.verified == true and
+              .verification.reason == "valid"
+            ' >/dev/null
+          git fetch --force --no-tags origin "refs/heads/main:refs/remotes/origin/main"
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "tag commit $commit is not on main" >&2
+            exit 1
+          fi
+          runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${commit}&branch=main&event=push&status=success&per_page=100")"
+          jq -e --arg sha "$commit" '
+            [.workflow_runs[] | select(
+              .head_sha == $sha and .head_branch == "main" and
+              .event == "push" and .status == "completed" and .conclusion == "success"
+            )] | length > 0
+          ' <<<"$runs" >/dev/null
+          metadata="$(cargo metadata --no-deps --format-version 1)"
+          if [ "$(jq -r '.packages | length' <<<"$metadata")" != "1" ]; then
+            echo "repository must contain exactly one crate" >&2
+            exit 1
+          fi
+          if ! jq -e --arg crate "$CRATE" --arg version "$version" '
+            .packages[0].name == $crate and .packages[0].version == $version
+          ' <<<"$metadata" >/dev/null; then
+            echo "tag ${GITHUB_REF_NAME} does not match ${CRATE} in Cargo.toml" >&2
+            exit 1
+          fi
+          {
+            echo "version=${version}"
+            echo "commit=${commit}"
+          } >> "$GITHUB_OUTPUT"
+          echo "verified signed tag ${GITHUB_REF_NAME} -> ${commit}"
+
+      - name: Check exact version before building
+        id: registry
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          body="$(mktemp)"
+          trap 'rm -f "$body"' EXIT
+          status="$(curl -q -sS --max-time 30 -A 'opendal-contrib release workflow' \
+            -o "$body" -w '%{http_code}' \
+            "https://crates.io/api/v1/crates/${CRATE}/${VERSION}")"
+          case "$status" in
+            404)
+              echo "state=absent" >> "$GITHUB_OUTPUT"
+              ;;
+            200)
+              if ! jq -se --arg crate "$CRATE" --arg version "$VERSION" '
+                length == 1 and
+                (.[0] | type == "object") and
+                (.[0].version | type == "object") and
+                .[0].version.crate == $crate and
+                .[0].version.num == $version and
+                .[0].version.yanked == false
+              ' "$body" >/dev/null; then
+                echo "crates.io version response is not one matching unyanked object" >&2
+                exit 1
+              fi
+              echo "state=published" >> "$GITHUB_OUTPUT"
+              echo "${CRATE} ${VERSION} is already published; skipping upload"
+              ;;
+            3[0-9][0-9])
+              echo "crates.io version check refused redirect HTTP ${status}" >&2
+              exit 1
+              ;;
+            *)
+              echo "crates.io version check failed with HTTP ${status}" >&2
+              exit 1
+              ;;
+          esac
+
+  publish:
+    needs: check
+    if: needs.check.outputs.state == 'absent'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+
+      # Pinned to v1.0.6. This step mints the crates.io OIDC token.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+        id: auth
+
+      - name: Publish to crates.io
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
