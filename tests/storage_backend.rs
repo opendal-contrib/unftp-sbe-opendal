@@ -38,6 +38,7 @@ use unftp_sbe_opendal::OpendalStorage;
 struct ErrorInjectionLayer {
     injected_path: &'static str,
     injected_stat_kind: opendal::ErrorKind,
+    injected_stat_metadata: Option<opendal::Metadata>,
     injected_list_kind: Option<opendal::ErrorKind>,
     injected_first_item_kind: Option<opendal::ErrorKind>,
     dir_stat_override: Option<bool>,
@@ -50,6 +51,7 @@ impl raw::Layer for ErrorInjectionLayer {
             inner: srv,
             injected_path: self.injected_path,
             injected_stat_kind: self.injected_stat_kind,
+            injected_stat_metadata: self.injected_stat_metadata.clone(),
             injected_list_kind: self.injected_list_kind,
             injected_first_item_kind: self.injected_first_item_kind,
             dir_stat_override: self.dir_stat_override,
@@ -63,6 +65,7 @@ struct ErrorInjectionService {
     inner: raw::Servicer,
     injected_path: &'static str,
     injected_stat_kind: opendal::ErrorKind,
+    injected_stat_metadata: Option<opendal::Metadata>,
     injected_list_kind: Option<opendal::ErrorKind>,
     injected_first_item_kind: Option<opendal::ErrorKind>,
     dir_stat_override: Option<bool>,
@@ -125,6 +128,9 @@ impl raw::Service for ErrorInjectionService {
         args: raw::OpStat,
     ) -> opendal::Result<raw::RpStat> {
         if path == self.injected_path {
+            if let Some(metadata) = &self.injected_stat_metadata {
+                return Ok(raw::RpStat::new(metadata.clone()));
+            }
             return Err(opendal::Error::new(
                 self.injected_stat_kind,
                 "stat error injected by the test",
@@ -759,6 +765,7 @@ async fn cwd_propagates_stat_errors() -> Result<()> {
             let op = Operator::new(services::Memory::default())?.layer(ErrorInjectionLayer {
                 injected_path: "forbidden/",
                 injected_stat_kind: injected_kind,
+                injected_stat_metadata: None,
                 injected_list_kind: None,
                 injected_first_item_kind: None,
                 dir_stat_override: None,
@@ -822,6 +829,7 @@ async fn metadata_returns_directory_after_mkd() -> Result<()> {
     let op = Operator::new(fs)?.layer(ErrorInjectionLayer {
         injected_path: "sub",
         injected_stat_kind: opendal::ErrorKind::NotFound,
+        injected_stat_metadata: None,
         injected_list_kind: None,
         injected_first_item_kind: None,
         dir_stat_override: None,
@@ -871,6 +879,7 @@ async fn metadata_and_mkd_use_list_probe_without_dir_stat() -> Result<()> {
     let op = base.clone().layer(ErrorInjectionLayer {
         injected_path: "implicit/",
         injected_stat_kind: opendal::ErrorKind::NotFound,
+        injected_stat_metadata: None,
         injected_list_kind: None,
         injected_first_item_kind: None,
         dir_stat_override: Some(false),
@@ -1045,6 +1054,7 @@ async fn mkd_fails_closed_on_metadata_errors() -> Result<()> {
         let op = base.clone().layer(ErrorInjectionLayer {
             injected_path,
             injected_stat_kind: stat_kind,
+            injected_stat_metadata: None,
             injected_list_kind: list_kind,
             injected_first_item_kind: first_item_kind,
             dir_stat_override: dir_stat,
@@ -1121,6 +1131,7 @@ async fn mkd_does_not_mask_probe_errors_behind_not_found() -> Result<()> {
         let op = base.clone().layer(ErrorInjectionLayer {
             injected_path,
             injected_stat_kind: stat_kind,
+            injected_stat_metadata: None,
             injected_list_kind: list_kind,
             injected_first_item_kind: first_item_kind,
             dir_stat_override: dir_stat,
@@ -1148,6 +1159,7 @@ async fn mkd_uses_dir_stat_without_requiring_list() -> Result<()> {
     let op = base.clone().layer(ErrorInjectionLayer {
         injected_path: "unused",
         injected_stat_kind: opendal::ErrorKind::NotFound,
+        injected_stat_metadata: None,
         injected_list_kind: None,
         injected_first_item_kind: None,
         dir_stat_override: Some(true),
@@ -1162,6 +1174,62 @@ async fn mkd_uses_dir_stat_without_requiring_list() -> Result<()> {
         .await
         .context("mkd created")?;
     assert!(base.exists("created/").await?);
+    Ok(())
+}
+
+/// Any metadata returned for the directory form counts as an existing path,
+/// even when it is not a directory marker.
+#[tokio::test]
+async fn mkd_rejects_directory_form_stat_metadata() -> Result<()> {
+    let base = Operator::new(services::Memory::default())?;
+    let op = base.clone().layer(ErrorInjectionLayer {
+        injected_path: "forbidden/",
+        injected_stat_kind: opendal::ErrorKind::NotFound,
+        injected_stat_metadata: Some(opendal::MetadataBuilder::file(0).build()),
+        injected_list_kind: None,
+        injected_first_item_kind: None,
+        dir_stat_override: None,
+        hide_list: false,
+    });
+    let storage = OpendalStorage::new(op);
+
+    let err = storage
+        .mkd(&DefaultUser, "forbidden")
+        .await
+        .expect_err("mkd must fail when the directory form stat succeeds");
+    assert_eq!(err.kind(), ErrorKind::PermanentFileNotAvailable);
+    assert!(!base.exists("forbidden/").await?);
+    Ok(())
+}
+
+/// The normalized FTP root always exists, even if a custom operator reports
+/// it as missing and would allow `create_dir("/")`.
+#[tokio::test]
+async fn mkd_rejects_normalized_root_without_probing_backend() -> Result<()> {
+    let base = Operator::new(services::Memory::default())?;
+    let op = base.clone().layer(ErrorInjectionLayer {
+        injected_path: "/",
+        injected_stat_kind: opendal::ErrorKind::NotFound,
+        injected_stat_metadata: None,
+        injected_list_kind: None,
+        injected_first_item_kind: None,
+        dir_stat_override: Some(false),
+        hide_list: false,
+    });
+    let storage = OpendalStorage::new(op);
+    let user = DefaultUser;
+
+    for path in ["/", "/dir/..", "/."] {
+        let err = storage
+            .mkd(&user, path)
+            .await
+            .expect_err("mkd of the FTP root must fail");
+        assert_eq!(
+            err.kind(),
+            ErrorKind::PermanentFileNotAvailable,
+            "mkd {path}"
+        );
+    }
     Ok(())
 }
 

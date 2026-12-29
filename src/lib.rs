@@ -111,10 +111,7 @@ impl OpendalStorage {
 
         if !path.ends_with('/') {
             match self.op.stat(&directory).await {
-                Ok(metadata) if metadata.is_dir() => {
-                    return Ok(PathLookup::Found(metadata));
-                }
-                Ok(_) => {}
+                Ok(metadata) => return Ok(PathLookup::Found(metadata)),
                 Err(err) if err.kind() == NotFound => {
                     not_found.get_or_insert(err);
                 }
@@ -558,14 +555,19 @@ impl<User: UserDetail> StorageBackend<User> for OpendalStorage {
 
     async fn mkd<P: AsRef<Path> + Send + Debug>(&self, _: &User, path: P) -> storage::Result<()> {
         let path = convert_path(path.as_ref())?;
+        if path == "/" {
+            return Err(Error::new(
+                storage::ErrorKind::PermanentFileNotAvailable,
+                "cannot create the FTP root directory",
+            ));
+        }
         let name = path.trim_end_matches('/');
-        let lookup_path = if name.is_empty() { "/" } else { name };
 
         // `create_dir` succeeds on an existing directory, and services that
         // keep `foo` and `foo/` as separate keys also create a directory next
         // to a file of the same name. MKD must fail in both cases, and must
         // fail closed whenever the probe cannot confirm absence.
-        match self.lookup_path(lookup_path).await.map_err(convert_err)? {
+        match self.lookup_path(name).await.map_err(convert_err)? {
             PathLookup::Found(_) => {
                 return Err(Error::new(
                     storage::ErrorKind::PermanentFileNotAvailable,
