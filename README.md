@@ -1,39 +1,47 @@
-# Apache OpenDAL™ unftp Integration
+# unftp-sbe-opendal
 
-[![Build Status]][actions] [![Latest Version]][crates.io] [![Crate Downloads]][crates.io] [![chat]][discord]
+[![CI](https://github.com/opendal-contrib/unftp-sbe-opendal/actions/workflows/ci.yml/badge.svg)](https://github.com/opendal-contrib/unftp-sbe-opendal/actions/workflows/ci.yml)
+[![Latest Version](https://img.shields.io/crates/v/unftp-sbe-opendal.svg)](https://crates.io/crates/unftp-sbe-opendal)
+[![Crate Downloads](https://img.shields.io/crates/d/unftp-sbe-opendal.svg)](https://crates.io/crates/unftp-sbe-opendal)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-[build status]: https://img.shields.io/github/actions/workflow/status/apache/opendal/ci_integration_unftp_sbe.yml?branch=main
-[actions]: https://github.com/apache/opendal/actions?query=branch%3Amain
-[latest version]: https://img.shields.io/crates/v/unftp-sbe-opendal.svg
-[crates.io]: https://crates.io/crates/unftp-sbe-opendal
-[crate downloads]: https://img.shields.io/crates/d/unftp-sbe-opendal.svg
-[chat]: https://img.shields.io/discord/1081052318650339399
-[discord]: https://opendal.apache.org/discord
+`unftp-sbe-opendal` is an [unftp](https://crates.io/crates/unftp) `StorageBackend` implementation for [Apache OpenDAL™](https://opendal.apache.org/) (community-supported).
 
-`unftp-sbe-opendal` is an [unftp](https://crates.io/crates/unftp) `StorageBackend` implementation using opendal.
+> **Note:** This project is maintained by members of the Apache OpenDAL™ community as a community-supported integration under [`opendal-contrib`](https://github.com/opendal-contrib). It is developed and released independently outside the Apache Software Foundation (ASF) release process. Apache OpenDAL, OpenDAL, and Apache are trademarks of the Apache Software Foundation.
 
 This crate can help you to access ANY storage services with the same FTP API.
 
-## Useful Links
+## Installation
 
-- Documentation: [release](https://docs.rs/unftp-sbe-opendal/) | [dev](https://opendal.apache.org/docs/integrations/unftp-sbe/target/doc/unftp_sbe_opendal/)
+Add `unftp-sbe-opendal` from crates.io and enable the `opendal` service features you use:
 
-## Examples
+```toml
+[dependencies]
+anyhow = "1"
+libunftp = "0.27"
+opendal = { version = "0.60", features = ["services-s3"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+unftp-sbe-opendal = "0.5"
+```
+
+The crate uses released `opendal` 0.60 and builds standalone from crates.io without an OpenDAL source checkout.
+
+## Example
 
 ```rust
 use anyhow::Result;
-use opendal::Operator;
 use opendal::services;
+use opendal::Operator;
 use unftp_sbe_opendal::OpendalStorage;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     // Create any service desired
-    let op = opendal::Operator::from_map::<services::S3>(
+    let op = opendal::Operator::from_iter::<services::S3>(
         [
             ("bucket".to_string(), "my_bucket".to_string()),
-            ("access_key".to_string(), "my_access_key".to_string()),
-            ("secret_key".to_string(), "my_secret_key".to_string()),
+            ("access_key_id".to_string(), "my_access_key".to_string()),
+            ("secret_access_key".to_string(), "my_secret_key".to_string()),
             ("endpoint".to_string(), "my_endpoint".to_string()),
             ("region".to_string(), "my_region".to_string()),
         ],
@@ -52,14 +60,12 @@ async fn main() -> Result<()> {
 }
 ```
 
-## Branding
+## Documentation
 
-The first and most prominent mentions must use the full form: **Apache OpenDAL™** of the name for any individual usage (webpage, handout, slides, etc.) Depending on the context and writing style, you should use the full form of the name sufficiently often to ensure that readers clearly understand the association of both the OpenDAL project and the OpenDAL software product to the ASF as the parent organization.
+See the API documentation on [docs.rs](https://docs.rs/unftp-sbe-opendal/).
 
-For more details, see the [Apache Product Name Usage Guide](https://www.apache.org/foundation/marks/guide).
+## License
 
-## License and Trademarks
-
-Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution notices.
 
 Apache OpenDAL, OpenDAL, and Apache are either registered trademarks or trademarks of the Apache Software Foundation.

@@ -15,13 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! `unftp-sbe-opendal` is an [unftp](https://crates.io/crates/unftp) `StorageBackend` implementation using opendal.
+//! `unftp-sbe-opendal` is an [unftp](https://crates.io/crates/unftp) `StorageBackend` implementation for
+//! [Apache OpenDAL™](https://opendal.apache.org/) (community-supported).
+//!
+//! This project is maintained by members of the Apache OpenDAL™ community as a
+//! community-supported integration under [`opendal-contrib`](https://github.com/opendal-contrib).
+//! It is developed and released independently outside the Apache Software Foundation (ASF)
+//! release process. Apache OpenDAL, OpenDAL, and Apache are trademarks of the Apache
+//! Software Foundation.
 //!
 //! This crate can help you to access ANY storage services with the same ftp API.
 //!
 //! # Example
 //!
 //! This example demonstrates how to use `unftp-sbe-opendal` with the `S3` service.
+//! Enable the `services-s3` feature on `opendal` in your application.
 //!
 //! ```no_run
 //! use anyhow::Result;
@@ -103,7 +111,7 @@ impl storage::Metadata for OpendalMetadata {
         // Listing output renders such entries without a timestamp instead.
         self.0
             .last_modified()
-            .and_then(|ts| std::time::SystemTime::try_from(ts).ok())
+            .map(Into::into)
             .ok_or_else(|| storage::ErrorKind::LocalError.into())
     }
 
@@ -623,14 +631,11 @@ mod tests {
 
     #[test]
     fn known_last_modified_returns_time() {
-        let ts = opendal::Timestamp::new(1_700_000_000, 0).unwrap();
+        let ts = opendal::raw::Timestamp::new(1_700_000_000, 0).unwrap();
         let mut builder = opendal::MetadataBuilder::file(5);
         builder.last_modified(ts);
         let file = OpendalMetadata(builder.build());
-        assert_eq!(
-            file.modified().unwrap(),
-            std::time::SystemTime::try_from(ts).unwrap()
-        );
+        assert_eq!(file.modified().unwrap(), std::time::SystemTime::from(ts));
     }
 
     #[test]
