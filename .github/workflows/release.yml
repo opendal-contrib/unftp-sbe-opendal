@@ -102,7 +102,7 @@ jobs:
           set -euo pipefail
           body="$(mktemp)"
           trap 'rm -f "$body"' EXIT
-          status="$(curl -sS -L --max-time 30 -A 'opendal-contrib release workflow' \
+          status="$(curl -q -sS --max-time 30 -A 'opendal-contrib release workflow' \
             -o "$body" -w '%{http_code}' \
             "https://crates.io/api/v1/crates/${CRATE}/${VERSION}")"
           case "$status" in
@@ -110,19 +110,23 @@ jobs:
               echo "state=absent" >> "$GITHUB_OUTPUT"
               ;;
             200)
-              if ! jq -e --arg crate "$CRATE" --arg version "$VERSION" '
-                .version.crate == $crate and .version.num == $version and
-                (.version.yanked | type == "boolean")
+              if ! jq -se --arg crate "$CRATE" --arg version "$VERSION" '
+                length == 1 and
+                (.[0] | type == "object") and
+                (.[0].version | type == "object") and
+                .[0].version.crate == $crate and
+                .[0].version.num == $version and
+                .[0].version.yanked == false
               ' "$body" >/dev/null; then
-                echo "unreadable crates.io version response" >&2
-                exit 1
-              fi
-              if [ "$(jq -r '.version.yanked' "$body")" = "true" ]; then
-                echo "${CRATE} ${VERSION} is yanked" >&2
+                echo "crates.io version response is not one matching unyanked object" >&2
                 exit 1
               fi
               echo "state=published" >> "$GITHUB_OUTPUT"
               echo "${CRATE} ${VERSION} is already published; skipping upload"
+              ;;
+            3[0-9][0-9])
+              echo "crates.io version check refused redirect HTTP ${status}" >&2
+              exit 1
               ;;
             *)
               echo "crates.io version check failed with HTTP ${status}" >&2
