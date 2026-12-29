@@ -83,6 +83,109 @@ impl OpendalStorage {
     pub fn new(op: Operator) -> Self {
         Self { op }
     }
+
+    /// Look up a converted FTP path while distinguishing confirmed absence
+    /// from failed probes.
+    ///
+    /// `dir_stat` makes `stat("dir/")` authoritative for directory existence
+    /// and absence. Otherwise a one-entry listing probes implicit prefixes
+    /// when the backend supports it; if it does not, absence stays
+    /// unconfirmed instead of being guessed from a `NotFound` stat.
+    async fn lookup_path(&self, path: &str) -> opendal::Result<PathLookup> {
+        use opendal::ErrorKind::*;
+
+        let directory = format!("{}/", path.trim_end_matches('/'));
+        let mut not_found = None;
+        let mut probe_error = None;
+
+        // Object stores only address directories with a trailing `/`, so try
+        // the exact path first and then the directory form below.
+        match self.op.stat(path).await {
+            Ok(metadata) => return Ok(PathLookup::Found(metadata)),
+            Err(err) if err.kind() == NotFound => not_found = Some(err),
+            Err(err) if matches!(err.kind(), IsADirectory | NotADirectory) => {
+                probe_error = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+
+        if !path.ends_with('/') {
+            match self.op.stat(&directory).await {
+                Ok(metadata) => return Ok(PathLookup::Found(metadata)),
+                Err(err) if err.kind() == NotFound => {
+                    not_found.get_or_insert(err);
+                }
+                Err(err) if matches!(err.kind(), IsADirectory | NotADirectory) => {
+                    probe_error.get_or_insert(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let info = self.op.info();
+        if info.hints().dir_stat() {
+            if let Some(err) = probe_error {
+                return Err(err);
+            }
+            return Ok(PathLookup::Missing(missing_error(not_found, path)));
+        }
+
+        if !info.capability().list() {
+            // Without a reliable directory stat or list probe, absence cannot
+            // be confirmed. Keep the probe error so MKD fails closed.
+            return Err(probe_error
+                .or(not_found)
+                .unwrap_or_else(|| opendal::Error::new(NotFound, format!("{path} not found"))));
+        }
+
+        let mut entries = match self.op.lister_with(&directory).limit(1).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == NotFound => {
+                return if let Some(err) = probe_error {
+                    Err(err)
+                } else {
+                    Ok(PathLookup::Missing(err))
+                };
+            }
+            Err(err) => return Err(err),
+        };
+
+        match entries.next().await {
+            Some(Ok(_)) => Ok(PathLookup::Found(opendal::MetadataBuilder::dir().build())),
+            Some(Err(err)) if err.kind() == NotFound => {
+                if let Some(err) = probe_error {
+                    Err(err)
+                } else {
+                    Ok(PathLookup::Missing(err))
+                }
+            }
+            Some(Err(err)) => Err(err),
+            None => {
+                if let Some(err) = probe_error {
+                    Err(err)
+                } else {
+                    Ok(PathLookup::Missing(missing_error(not_found, path)))
+                }
+            }
+        }
+    }
+}
+
+/// Result of probing whether an FTP path exists.
+enum PathLookup {
+    Found(opendal::Metadata),
+    /// The path is confirmed absent; the error records the `NotFound` that
+    /// established it.
+    Missing(opendal::Error),
+}
+
+fn missing_error(error: Option<opendal::Error>, path: &str) -> opendal::Error {
+    error.unwrap_or_else(|| {
+        opendal::Error::new(
+            opendal::ErrorKind::NotFound,
+            format!("{path} does not exist"),
+        )
+    })
 }
 
 /// A wrapper around [`opendal::Metadata`] to implement [`storage::Metadata`].
@@ -260,48 +363,10 @@ impl<User: UserDetail> StorageBackend<User> for OpendalStorage {
         _: &User,
         path: P,
     ) -> storage::Result<Self::Metadata> {
-        use opendal::ErrorKind::*;
-
         let path = convert_path(path.as_ref())?;
-        let directory = format!("{}/", path.trim_end_matches('/'));
-
-        // Try the path as a file first. Object stores only address directories
-        // with a trailing `/`, so fall back to the directory form below.
-        let mut stat_error = match self.op.stat(&path).await {
-            Ok(metadata) => return Ok(OpendalMetadata(metadata)),
-            Err(e) if matches!(e.kind(), NotFound | NotADirectory | IsADirectory) => e,
-            Err(e) => return Err(convert_err(e)),
-        };
-
-        if !path.ends_with('/') {
-            match self.op.stat(&directory).await {
-                Ok(metadata) if metadata.is_dir() => return Ok(OpendalMetadata(metadata)),
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), NotFound | NotADirectory | IsADirectory) => {
-                    stat_error = e;
-                }
-                Err(e) => return Err(convert_err(e)),
-            }
-        }
-
-        // Object stores can serve implicit prefix directories that have no
-        // directory entry of their own; probing needs the list capability.
-        if !self.op.info().capability().list() {
-            return Err(convert_err(stat_error));
-        }
-        match self.op.lister(&directory).await {
-            Ok(mut entries) => match entries.next().await {
-                Some(Ok(_)) => Ok(OpendalMetadata(opendal::MetadataBuilder::dir().build())),
-                Some(Err(e)) if matches!(e.kind(), NotFound | NotADirectory | Unsupported) => {
-                    Err(convert_err(stat_error))
-                }
-                Some(Err(e)) => Err(convert_err(e)),
-                None => Err(convert_err(stat_error)),
-            },
-            Err(e) if matches!(e.kind(), NotFound | NotADirectory | Unsupported) => {
-                Err(convert_err(stat_error))
-            }
-            Err(e) => Err(convert_err(e)),
+        match self.lookup_path(&path).await.map_err(convert_err)? {
+            PathLookup::Found(metadata) => Ok(OpendalMetadata(metadata)),
+            PathLookup::Missing(err) => Err(convert_err(err)),
         }
     }
 
@@ -489,11 +554,33 @@ impl<User: UserDetail> StorageBackend<User> for OpendalStorage {
     }
 
     async fn mkd<P: AsRef<Path> + Send + Debug>(&self, _: &User, path: P) -> storage::Result<()> {
-        let mut path_str = convert_path(path.as_ref())?;
-        if !path_str.ends_with('/') {
-            path_str.push('/');
+        let path = convert_path(path.as_ref())?;
+        if path == "/" {
+            return Err(Error::new(
+                storage::ErrorKind::PermanentFileNotAvailable,
+                "cannot create the FTP root directory",
+            ));
         }
-        self.op.create_dir(&path_str).await.map_err(convert_err)
+        let name = path.trim_end_matches('/');
+
+        // `create_dir` succeeds on an existing directory, and services that
+        // keep `foo` and `foo/` as separate keys also create a directory next
+        // to a file of the same name. MKD must fail in both cases, and must
+        // fail closed whenever the probe cannot confirm absence.
+        match self.lookup_path(name).await.map_err(convert_err)? {
+            PathLookup::Found(_) => {
+                return Err(Error::new(
+                    storage::ErrorKind::PermanentFileNotAvailable,
+                    format!("{path} already exists"),
+                ));
+            }
+            PathLookup::Missing(_) => {}
+        }
+
+        self.op
+            .create_dir(&format!("{name}/"))
+            .await
+            .map_err(convert_err)
     }
 
     async fn rename<P: AsRef<Path> + Send + Debug>(
