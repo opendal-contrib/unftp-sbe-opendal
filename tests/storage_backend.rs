@@ -30,14 +30,17 @@ use unftp_core::auth::DefaultUser;
 use unftp_core::storage::{ErrorKind, Metadata, StorageBackend};
 use unftp_sbe_opendal::OpendalStorage;
 
-/// Test layer that injects fixed [`opendal::ErrorKind`]s for `stat` or `list`
-/// calls on one path and can hide the `list` capability, emulating backends
-/// whose metadata checks fail for reasons other than a missing path.
+/// Test layer that injects [`opendal::ErrorKind`]s for `stat`, `list`, or the
+/// first listed item on one path. It can also override `dir_stat` and hide the
+/// `list` capability, emulating backends whose metadata checks fail or cannot
+/// establish that a path is absent.
 #[derive(Debug)]
 struct ErrorInjectionLayer {
     injected_path: &'static str,
     injected_stat_kind: opendal::ErrorKind,
     injected_list_kind: Option<opendal::ErrorKind>,
+    injected_first_item_kind: Option<opendal::ErrorKind>,
+    dir_stat_override: Option<bool>,
     hide_list: bool,
 }
 
@@ -48,6 +51,8 @@ impl raw::Layer for ErrorInjectionLayer {
             injected_path: self.injected_path,
             injected_stat_kind: self.injected_stat_kind,
             injected_list_kind: self.injected_list_kind,
+            injected_first_item_kind: self.injected_first_item_kind,
+            dir_stat_override: self.dir_stat_override,
             hide_list: self.hide_list,
         })
     }
@@ -59,7 +64,23 @@ struct ErrorInjectionService {
     injected_path: &'static str,
     injected_stat_kind: opendal::ErrorKind,
     injected_list_kind: Option<opendal::ErrorKind>,
+    injected_first_item_kind: Option<opendal::ErrorKind>,
+    dir_stat_override: Option<bool>,
     hide_list: bool,
+}
+
+struct FirstItemErrorLister {
+    inner: oio::Lister,
+    error: Option<opendal::Error>,
+}
+
+impl oio::List for FirstItemErrorLister {
+    async fn next(&mut self) -> opendal::Result<Option<oio::Entry>> {
+        if let Some(err) = self.error.take() {
+            return Err(err);
+        }
+        oio::List::next(&mut self.inner).await
+    }
 }
 
 impl raw::Service for ErrorInjectionService {
@@ -81,7 +102,11 @@ impl raw::Service for ErrorInjectionService {
     }
 
     fn hints(&self) -> opendal::Hints {
-        self.inner.hints()
+        let hints = self.inner.hints();
+        match self.dir_stat_override {
+            Some(dir_stat) => hints.with_dir_stat(dir_stat),
+            None => hints,
+        }
     }
 
     async fn create_dir(
@@ -136,10 +161,20 @@ impl raw::Service for ErrorInjectionService {
         path: &str,
         args: raw::OpList,
     ) -> opendal::Result<Self::Lister> {
-        if path == self.injected_path
-            && let Some(kind) = self.injected_list_kind
-        {
-            return Err(opendal::Error::new(kind, "list error injected by the test"));
+        if path == self.injected_path {
+            if let Some(kind) = self.injected_list_kind {
+                return Err(opendal::Error::new(kind, "list error injected by the test"));
+            }
+            if let Some(kind) = self.injected_first_item_kind {
+                let lister: Self::Lister = Box::new(FirstItemErrorLister {
+                    inner: self.inner.list(ctx, path, args)?,
+                    error: Some(opendal::Error::new(
+                        kind,
+                        "first list item error injected by the test",
+                    )),
+                });
+                return Ok(lister);
+            }
         }
         self.inner.list(ctx, path, args)
     }
@@ -725,6 +760,8 @@ async fn cwd_propagates_stat_errors() -> Result<()> {
                 injected_path: "forbidden/",
                 injected_stat_kind: injected_kind,
                 injected_list_kind: None,
+                injected_first_item_kind: None,
+                dir_stat_override: None,
                 hide_list,
             });
             let storage = OpendalStorage::new(op);
@@ -786,6 +823,8 @@ async fn metadata_returns_directory_after_mkd() -> Result<()> {
         injected_path: "sub",
         injected_stat_kind: opendal::ErrorKind::NotFound,
         injected_list_kind: None,
+        injected_first_item_kind: None,
+        dir_stat_override: None,
         hide_list: false,
     });
     let storage = OpendalStorage::new(op);
@@ -820,6 +859,40 @@ async fn metadata_returns_directory_for_implicit_prefix() -> Result<()> {
             .with_context(|| format!("metadata {path}"))?;
         assert!(metadata.is_dir(), "{path} must be a directory");
     }
+    Ok(())
+}
+
+/// Without reliable directory `stat`, metadata falls back to a one-entry
+/// listing to find implicit prefixes and confirm absence.
+#[tokio::test]
+async fn metadata_and_mkd_use_list_probe_without_dir_stat() -> Result<()> {
+    let base = Operator::new(services::Memory::default())?;
+    base.write("implicit/file.txt", "abc").await?;
+    let op = base.clone().layer(ErrorInjectionLayer {
+        injected_path: "implicit/",
+        injected_stat_kind: opendal::ErrorKind::NotFound,
+        injected_list_kind: None,
+        injected_first_item_kind: None,
+        dir_stat_override: Some(false),
+        hide_list: false,
+    });
+    let storage = OpendalStorage::new(op);
+    let user = DefaultUser;
+
+    let metadata = storage
+        .metadata(&user, "/implicit")
+        .await
+        .context("metadata /implicit")?;
+    assert!(metadata.is_dir());
+
+    let err = storage
+        .metadata(&user, "/missing")
+        .await
+        .expect_err("metadata /missing must fail");
+    assert_eq!(err.kind(), ErrorKind::PermanentFileNotAvailable);
+
+    storage.mkd(&user, "missing").await.context("mkd missing")?;
+    assert!(base.exists("missing/").await?);
     Ok(())
 }
 
@@ -861,40 +934,111 @@ async fn metadata_missing_returns_file_not_available() -> Result<()> {
     Ok(())
 }
 
-/// `mkd` must fail closed when the existence check hits a `stat` or `list`
-/// error other than a missing path, and must not create the directory.
+/// `mkd` must fail closed when the existence probe fails, including errors
+/// that the shared FTP error mapping folds into `PermanentFileNotAvailable`.
 #[tokio::test]
 async fn mkd_fails_closed_on_metadata_errors() -> Result<()> {
     let user = DefaultUser;
 
-    for (injected_path, stat_kind, list_kind, expected_kind, label) in [
+    for (
+        label,
+        injected_path,
+        stat_kind,
+        list_kind,
+        first_item_kind,
+        dir_stat,
+        hide_list,
+        expected_kind,
+    ) in [
         (
+            "stat path permission denied",
             "forbidden",
             opendal::ErrorKind::PermissionDenied,
             None,
+            None,
+            None,
+            false,
             ErrorKind::PermissionDenied,
-            "stat path permission denied",
         ),
         (
+            "stat directory unexpected error",
             "forbidden/",
             opendal::ErrorKind::Unexpected,
             None,
+            None,
+            None,
+            false,
             ErrorKind::LocalError,
-            "stat directory unexpected error",
         ),
         (
+            "list permission denied",
             "forbidden/",
             opendal::ErrorKind::NotFound,
             Some(opendal::ErrorKind::PermissionDenied),
+            None,
+            Some(false),
+            false,
             ErrorKind::PermissionDenied,
-            "list permission denied",
         ),
         (
+            "list unexpected error",
             "forbidden/",
             opendal::ErrorKind::NotFound,
             Some(opendal::ErrorKind::Unexpected),
+            None,
+            Some(false),
+            false,
             ErrorKind::LocalError,
-            "list unexpected error",
+        ),
+        (
+            "stat path already exists",
+            "forbidden",
+            opendal::ErrorKind::AlreadyExists,
+            None,
+            None,
+            None,
+            false,
+            ErrorKind::PermanentFileNotAvailable,
+        ),
+        (
+            "stat directory already exists",
+            "forbidden/",
+            opendal::ErrorKind::AlreadyExists,
+            None,
+            None,
+            None,
+            false,
+            ErrorKind::PermanentFileNotAvailable,
+        ),
+        (
+            "list open already exists",
+            "forbidden/",
+            opendal::ErrorKind::NotFound,
+            Some(opendal::ErrorKind::AlreadyExists),
+            None,
+            Some(false),
+            false,
+            ErrorKind::PermanentFileNotAvailable,
+        ),
+        (
+            "first list item already exists",
+            "forbidden/",
+            opendal::ErrorKind::NotFound,
+            None,
+            Some(opendal::ErrorKind::AlreadyExists),
+            Some(false),
+            false,
+            ErrorKind::PermanentFileNotAvailable,
+        ),
+        (
+            "no list capability cannot confirm absence",
+            "forbidden/",
+            opendal::ErrorKind::NotFound,
+            None,
+            None,
+            Some(false),
+            true,
+            ErrorKind::PermanentFileNotAvailable,
         ),
     ] {
         let base = Operator::new(services::Memory::default())?;
@@ -902,7 +1046,9 @@ async fn mkd_fails_closed_on_metadata_errors() -> Result<()> {
             injected_path,
             injected_stat_kind: stat_kind,
             injected_list_kind: list_kind,
-            hide_list: false,
+            injected_first_item_kind: first_item_kind,
+            dir_stat_override: dir_stat,
+            hide_list,
         });
         let storage = OpendalStorage::new(op);
 
@@ -916,6 +1062,106 @@ async fn mkd_fails_closed_on_metadata_errors() -> Result<()> {
             "{label}: mkd must not create the directory"
         );
     }
+    Ok(())
+}
+
+/// Probe errors must not be replaced with a prior or later `NotFound`.
+#[tokio::test]
+async fn mkd_does_not_mask_probe_errors_behind_not_found() -> Result<()> {
+    let user = DefaultUser;
+
+    for (label, injected_path, stat_kind, list_kind, first_item_kind, dir_stat, expected_kind) in [
+        (
+            "list open unsupported after stat not found",
+            "forbidden/",
+            opendal::ErrorKind::NotFound,
+            Some(opendal::ErrorKind::Unsupported),
+            None,
+            Some(false),
+            ErrorKind::LocalError,
+        ),
+        (
+            "list open not a directory after stat not found",
+            "forbidden/",
+            opendal::ErrorKind::NotFound,
+            Some(opendal::ErrorKind::NotADirectory),
+            None,
+            Some(false),
+            ErrorKind::LocalError,
+        ),
+        (
+            "first list item unsupported after stat not found",
+            "forbidden/",
+            opendal::ErrorKind::NotFound,
+            None,
+            Some(opendal::ErrorKind::Unsupported),
+            Some(false),
+            ErrorKind::LocalError,
+        ),
+        (
+            "prior stat is a directory",
+            "forbidden",
+            opendal::ErrorKind::IsADirectory,
+            None,
+            None,
+            None,
+            ErrorKind::LocalError,
+        ),
+        (
+            "prior stat not a directory",
+            "forbidden",
+            opendal::ErrorKind::NotADirectory,
+            None,
+            None,
+            None,
+            ErrorKind::LocalError,
+        ),
+    ] {
+        let base = Operator::new(services::Memory::default())?;
+        let op = base.clone().layer(ErrorInjectionLayer {
+            injected_path,
+            injected_stat_kind: stat_kind,
+            injected_list_kind: list_kind,
+            injected_first_item_kind: first_item_kind,
+            dir_stat_override: dir_stat,
+            hide_list: false,
+        });
+        let storage = OpendalStorage::new(op);
+
+        let err = storage
+            .mkd(&user, "forbidden")
+            .await
+            .expect_err("mkd must fail when the metadata probe is ambiguous");
+        assert_eq!(err.kind(), expected_kind, "{label}");
+        assert!(
+            !base.exists("forbidden/").await?,
+            "{label}: mkd must not create the directory"
+        );
+    }
+    Ok(())
+}
+
+/// Reliable directory `stat` establishes absence without requiring `list`.
+#[tokio::test]
+async fn mkd_uses_dir_stat_without_requiring_list() -> Result<()> {
+    let base = Operator::new(services::Memory::default())?;
+    let op = base.clone().layer(ErrorInjectionLayer {
+        injected_path: "unused",
+        injected_stat_kind: opendal::ErrorKind::NotFound,
+        injected_list_kind: None,
+        injected_first_item_kind: None,
+        dir_stat_override: Some(true),
+        hide_list: true,
+    });
+    assert!(!op.info().capability().list());
+    assert!(op.info().hints().dir_stat());
+    let storage = OpendalStorage::new(op);
+
+    storage
+        .mkd(&DefaultUser, "created")
+        .await
+        .context("mkd created")?;
+    assert!(base.exists("created/").await?);
     Ok(())
 }
 
