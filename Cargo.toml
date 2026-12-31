@@ -16,9 +16,12 @@
 # under the License.
 
 [package]
+categories = ["filesystem", "network-programming"]
 description = "libunftp storage back-end for Apache OpenDAL™ (community-supported)"
+documentation = "https://docs.rs/unftp-sbe-opendal"
 edition = "2024"
 homepage = "https://github.com/opendal-contrib/unftp-sbe-opendal"
+keywords = ["ftp", "libunftp", "opendal", "storage", "unftp"]
 license = "Apache-2.0"
 name = "unftp-sbe-opendal"
 repository = "https://github.com/opendal-contrib/unftp-sbe-opendal"

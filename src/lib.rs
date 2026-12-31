@@ -15,14 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! `unftp-sbe-opendal` is an [unftp](https://crates.io/crates/unftp) `StorageBackend` implementation for
-//! [Apache OpenDAL™](https://opendal.apache.org/) (community-supported).
+//! `unftp-sbe-opendal` is an [unftp](https://crates.io/crates/libunftp) `StorageBackend` implementation for
+//! [Apache OpenDAL™](https://opendal.apache.org/), providing FTP access to any storage service supported by OpenDAL.
 //!
-//! This project is maintained by members of the Apache OpenDAL™ community as a
-//! community-supported integration under [`opendal-contrib`](https://github.com/opendal-contrib).
-//! It is developed and released independently outside the Apache Software Foundation (ASF)
-//! release process. Apache OpenDAL, OpenDAL, and Apache are trademarks of the Apache
-//! Software Foundation.
+//! This project is independently developed and released, and is community-maintained outside
+//! the Apache Software Foundation (ASF) under [`opendal-contrib`](https://github.com/opendal-contrib).
+//! It was migrated from the Apache OpenDAL™ `unftp-sbe` integration. The Apache OpenDAL PMC
+//! does not maintain, audit, endorse, provide user support, or handle security/CVE reports for
+//! this project. Apache OpenDAL, OpenDAL, and Apache are trademarks of the Apache Software
+//! Foundation.
 //!
 //! This crate can help you to access ANY storage services with the same ftp API.
 //!
@@ -40,7 +41,7 @@
 //! #[tokio::main]
 //! async fn main() -> Result<()> {
 //!     // Create any service desired
-//!     let op = opendal::Operator::from_iter::<services::S3>(
+//!     let op = Operator::from_iter::<services::S3>(
 //!         [
 //!             ("bucket".to_string(), "my_bucket".to_string()),
 //!             ("access_key_id".to_string(), "my_access_key".to_string()),
@@ -62,6 +63,37 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # URI configuration
+//!
+//! `OpendalStorage::new` accepts any `opendal::Operator`. OpenDAL 0.60 can create an
+//! operator from a service scheme with `Operator::via_iter` or `Operator::from_uri`,
+//! which resolve the scheme through `opendal::OperatorRegistry`:
+//!
+//! ```no_run
+//! use opendal::Operator;
+//! use unftp_sbe_opendal::OpendalStorage;
+//!
+//! fn main() -> opendal::Result<()> {
+//!     opendal::init_default_registry();
+//!     // Requires the `services-fs` feature on `opendal`.
+//!     // Point `root` at a writable directory for the FTP root.
+//!     let op = Operator::via_iter(
+//!         "fs",
+//!         [("root".to_string(), "/tmp/opendal-ftp".to_string())],
+//!     )?;
+//!
+//!     let _backend = OpendalStorage::new(op);
+//!     Ok(())
+//! }
+//! ```
+//!
+//! With the `opendal` facade, enabled `services-*` features are registered
+//! automatically before `main` when the default `auto-register-services` feature is
+//! enabled. Otherwise call `opendal::init_default_registry()` before constructing
+//! from a URI or scheme. With split `opendal-core` and `opendal-service-*` crates,
+//! call the service crate's `register_<service>_service` function with
+//! `OperatorRegistry::get()` first; only `memory` is registered by default.
 
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
