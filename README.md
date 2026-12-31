@@ -87,7 +87,7 @@ use opendal::Operator;
 use unftp_sbe_opendal::OpendalStorage;
 
 fn main() -> opendal::Result<()> {
-    opendal::init_default_registry();
+    opendal::install_default();
     // Requires the `services-fs` feature on `opendal`.
     // Point `root` at a writable directory for the FTP root.
     let op = Operator::via_iter(
@@ -101,7 +101,7 @@ fn main() -> opendal::Result<()> {
 }
 ```
 
-With the `opendal` facade, services enabled through `services-*` features are registered automatically before `main` when the default `auto-register-services` feature is enabled. If you disable that feature or use a `staticlib` build where constructors may be omitted, call `opendal::init_default_registry()` before creating an operator from a URI or scheme. `opendal::OperatorRegistry::get().schemes()` returns the currently registered schemes.
+With the `opendal` facade, enabled `services-*` features and the enabled process-wide defaults are installed automatically before `main` when the default `auto-register-services` feature is enabled. If you disable that feature or use a `staticlib` build where constructors may be omitted, call `opendal::install_default()` before creating an operator from a URI or scheme. `opendal::init_default_registry()` registers the enabled services and layers only. `opendal::OperatorRegistry::get().schemes()` returns the currently registered schemes.
 
 When using the split `opendal-core` and `opendal-service-*` crates, only `memory` is registered by default. Register the service crate explicitly; for example:
 
