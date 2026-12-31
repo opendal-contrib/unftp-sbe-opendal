@@ -72,3 +72,42 @@ jobs:
             -D rustdoc::invalid_rust_codeblocks
             -D rustdoc::bare_urls
         run: cargo doc --lib --no-deps --all-features
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          for file in LICENSE NOTICE; do
+            if [ ! -f "$file" ] || [ -L "$file" ]; then
+              echo "repository root is missing regular $file" >&2
+              exit 1
+            fi
+          done
+          dangling="$(find . \( -path ./.git -o -path ./target \) -prune -o -type l ! -exec test -e {} \; -print)"
+          if [ -n "$dangling" ]; then
+            echo "repository contains a dangling symlink:" >&2
+            echo "$dangling" >&2
+            exit 1
+          fi
+          cargo generate-lockfile
+          cargo package --locked
+          shopt -s nullglob
+          crates=(target/package/*.crate)
+          if [ "${#crates[@]}" -eq 0 ]; then
+            echo "cargo package produced no crate archive" >&2
+            exit 1
+          fi
+          for crate in "${crates[@]}"; do
+            base="$(basename "$crate" .crate)"
+            verbose="$(tar -tvzf "$crate")"
+            if grep '^l' >/dev/null <<<"$verbose"; then
+              echo "crate archive contains a symlink: $crate" >&2
+              exit 1
+            fi
+            names="$(tar -tzf "$crate")"
+            for file in LICENSE NOTICE; do
+              if ! grep -Fx "${base}/${file}" >/dev/null <<<"$names"; then
+                echo "crate archive is missing regular ${base}/${file}: $crate" >&2
+                exit 1
+              fi
+            done
+          done

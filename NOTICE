@@ -3,3 +3,11 @@ Copyright 2023-2026 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
+
+unftp-sbe-opendal was migrated from the Apache OpenDAL repository and is
+independently developed, released, and community-maintained outside the Apache
+Software Foundation under the opendal-contrib organization. It is not an Apache
+Software Foundation release. The Apache OpenDAL PMC does not maintain, audit,
+endorse, provide user support, or handle security/CVE reports for this project.
+
+Apache OpenDAL, OpenDAL, and Apache are trademarks of the Apache Software Foundation.
